@@ -338,7 +338,7 @@ dt{font-weight:700}dd{overflow-wrap:anywhere;white-space:pre-wrap}
     <div class="actions enter d3"><a class="btn" href="#booking" data-i="bookLong"></a><a class="btn ghost" href="#services" data-i="explore"></a></div>
   </div>
   <div class="visual enter d2">
-    <div class="arch"><img id="heroImg" data-ph data-default="https://images.pexels.com/photos/3845806/pexels-photo-3845806.jpeg?auto=compress&cs=tinysrgb&w=900" width="900" height="1125" fetchpriority="high" data-alt="altHero" alt=""><span class="note" data-i="illus"></span></div>
+    <div class="arch"><img id="heroImg" data-ph width="900" height="1125" fetchpriority="high" data-alt="altHero" alt=""></div>
     <div class="chip"><svg class="icon"><use href="#i-tooth"/></svg><span data-i="chip1"></span></div>
     <div class="chip"><svg class="icon"><use href="#i-team"/></svg><span data-i="chip2"></span></div>
     <div class="chip"><svg class="icon"><use href="#i-heart"/></svg><span data-i="chip3"></span></div>
@@ -347,8 +347,8 @@ dt{font-weight:700}dd{overflow-wrap:anywhere;white-space:pre-wrap}
 
 <section id="about"><div class="wrap about">
   <div class="collage reveal">
-    <div class="arch"><img id="aboutImg1" data-ph data-default="https://images.pexels.com/photos/3884125/pexels-photo-3884125.jpeg?auto=compress&cs=tinysrgb&w=700" loading="lazy" width="700" height="1020" data-alt="altAbout1" alt=""><span class="note" data-i="illus"></span></div>
-    <div class="arch"><img id="aboutImg2" data-ph data-default="https://images.pexels.com/photos/3952136/pexels-photo-3952136.jpeg?auto=compress&cs=tinysrgb&w=500" loading="lazy" width="500" height="666" data-alt="altAbout2" alt=""><span class="note" data-i="illus"></span></div>
+    <div class="arch"><img id="aboutImg1" data-ph loading="lazy" width="700" height="1020" data-alt="altAbout1" alt=""></div>
+    <div class="arch"><img id="aboutImg2" data-ph loading="lazy" width="500" height="666" data-alt="altAbout2" alt=""></div>
   </div>
   <div class="reveal">
     <h2 data-i="aboutTitle"></h2><p data-i="aboutText"></p>
@@ -532,6 +532,7 @@ image:["Image (JPG, PNG or WebP)","صورة (JPG أو PNG أو WebP)"],imgBefore
 kind:["Type","النوع"],single:["Clinic photo","صورة للعيادة"],pair:["Before and after","قبل وبعد"],category:["Category","الفئة"],cats:["Gallery categories","فئات المعرض"],catEn:["New category (English)","فئة جديدة (إنجليزي)"],catAr:["New category (Arabic)","فئة جديدة (عربي)"],
 consent:["The patient gave written consent to publish these photos.","أعطى المريض موافقة خطية على نشر هذه الصور."],
 revName:["Patient name (as they agreed to show it)","اسم المريض (كما وافق على إظهاره)"],revText:["Their words","نص رأيه"],approved:["Approved and visible","معتمد وظاهر"],real:["This is real feedback from a patient who agreed to publication.","هذا رأي حقيقي من مريض وافق على نشره."],
+needRules:["Publish the new Firestore rules so visitors can cache the site.","انشر قواعد Firestore الجديدة حتى يعمل حفظ الموقع على أجهزة الزوار."],
 badFile:["Use a JPG, PNG or WebP image under 8 MB.","استخدم صورة JPG أو PNG أو WebP بحجم أقل من 8 ميغابايت."],needImg:["Add the required image.","أضف الصورة المطلوبة."],
 addrEn:["Address (English)","العنوان (إنجليزي)"],addrAr:["Address (Arabic)","العنوان (عربي)"],hrsEn:["Opening hours (English)","ساعات العمل (إنجليزي)"],hrsAr:["Opening hours (Arabic)","ساعات العمل (عربي)"],
 waNum:["WhatsApp number with country code","رقم واتساب مع رمز البلد"],igUrl:["Instagram URL","رابط إنستغرام"],mapsUrl:["Google Maps link","رابط خرائط غوغل"],mapQ:["Map pin: coordinates or full address","موقع الدبوس: إحداثيات أو عنوان كامل"],
@@ -594,25 +595,50 @@ async function initFirebase(){
   import(SDK+"firebase-analytics.js").then(async an=>{if(await an.isSupported())an.getAnalytics(a)}).catch(()=>{});
 }
 const rows=snap=>snap.docs.map(d=>({...d.data(),id:d.id}));
-/* Live public data */
+/* Device cache (IndexedDB: localStorage is too small for photos) */
+const idb=(mode,run)=>new Promise((ok,no)=>{
+  const open=indexedDB.open("bourji",1);
+  open.onupgradeneeded=()=>open.result.createObjectStore("kv");
+  open.onerror=()=>no(open.error);
+  open.onsuccess=()=>{const db=open.result,tx=db.transaction("kv",mode),req=run(tx.objectStore("kv"));tx.oncomplete=()=>{db.close();ok(req.result)};tx.onerror=tx.onabort=()=>{db.close();no(tx.error)}};
+});
+let cachedVersion=null,fetchRun=0;
+const hidePreloader=()=>$("#preloader").classList.add("done");
+function showData(d){
+  S.settings={...DEFAULT_SETTINGS,...d.settings};
+  S.services=d.services??DEFAULT_SERVICES;S.doctors=d.doctors??DEFAULT_DOCTORS;
+  S.gallery=d.gallery;S.reviews=d.reviews;S.loading=false;
+  renderPublic();renderGallery();renderReviews();hidePreloader();
+}
+async function restoreCache(){
+  try{const d=await idb("readonly",st=>st.get("site"));if(d){cachedVersion=d.v;showData(d)}}catch(e){console.warn("cache",e)}
+}
+async function fetchPublic(version){
+  const {db,fs}=F,run=++fetchRun;
+  const list=async q=>rows(await fs.getDocs(q));
+  const snap=await fs.getDoc(fs.doc(db,"settings","public")),settings=snap.exists()?snap.data():{};
+  const [services,doctors,gallery,reviews]=await Promise.all([
+    settings.servicesSeeded?list(fs.query(fs.collection(db,"services"),fs.where("enabled","==",true))).then(l=>l.sort(byOrder)):null,
+    settings.doctorsSeeded?list(fs.collection(db,"doctors")).then(l=>l.sort(byOrder)):null,
+    list(fs.query(fs.collection(db,"gallery"),fs.orderBy("createdAt","desc"),fs.limit(30))),
+    list(fs.query(fs.collection(db,"testimonials"),fs.where("approved","==",true)))
+  ]);
+  if(run!==fetchRun)return; // a newer refresh already started
+  const data={v:version,settings,services,doctors,gallery,reviews};
+  showData(data);cachedVersion=version;
+  idb("readwrite",st=>st.put(data,"site")).catch(e=>console.warn("cache",e));
+}
+/* Only a tiny version document is checked; content is downloaded when it changes */
 function watchPublic(){
   const {db,fs}=F;
-  const warn=e=>{console.warn("Firestore:",e.code||e);S.loading=false;renderPublic()};
-  let offSvc,offDoc,mode="";
-  fs.onSnapshot(fs.doc(db,"settings","public"),s=>{
-    const data=s.exists()?s.data():{};
-    S.settings={...DEFAULT_SETTINGS,...data};
-    const next=`${!!data.servicesSeeded}|${!!data.doctorsSeeded}`;
-    if(next!==mode){
-      mode=next;offSvc?.();offDoc?.();
-      if(data.servicesSeeded) offSvc=fs.onSnapshot(fs.query(fs.collection(db,"services"),fs.where("enabled","==",true)),q=>{S.services=rows(q).sort(byOrder);renderPublic()},warn);
-      if(data.doctorsSeeded) offDoc=fs.onSnapshot(fs.collection(db,"doctors"),q=>{S.doctors=rows(q).sort(byOrder);renderPublic()},warn);
-    }
-    S.loading=false;renderPublic();
-  },warn);
-  fs.onSnapshot(fs.query(fs.collection(db,"gallery"),fs.orderBy("createdAt","desc"),fs.limit(30)),q=>{S.gallery=rows(q).sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0));renderGallery()},warn);
-  fs.onSnapshot(fs.query(fs.collection(db,"testimonials"),fs.where("approved","==",true)),q=>{S.reviews=rows(q);renderReviews()},warn);
+  const failed=e=>{console.warn("Firestore:",e.code||e);S.loading=false;renderPublic();hidePreloader()};
+  const refresh=v=>{if(v===null||v!==cachedVersion)fetchPublic(v).catch(failed)};
+  fs.onSnapshot(fs.doc(db,"meta","version"),
+    s=>refresh(s.exists()?s.data().v:null),
+    e=>{console.warn("meta/version:",e.code||e);refresh(null)});
 }
+/* Admin changes bump the version so every visitor refreshes once */
+const bump=()=>F.fs.setDoc(F.fs.doc(F.db,"meta","version"),{v:Date.now()}).catch(e=>{console.warn(e);toast(t("needRules"),"bad")});
 
 /* ---------- 6. Public rendering ---------- */
 function applyLang(){
@@ -626,10 +652,11 @@ function applyLang(){
 function renderPublic(){
   const s=S.settings;
   $$("[data-logo]").forEach(e=>e.innerHTML=logoHtml());
+  /* only the clinic's own photos are ever shown; an empty slot keeps the soft tooth mark */
   [["heroImg",s.heroImage],["aboutImg1",s.aboutImage1],["aboutImg2",s.aboutImage2]].forEach(([id,u])=>{
-    const img=$("#"+id),src=safeUrl(u)||img.dataset.default;
-    if(img.getAttribute("src")!==src)img.src=src;
-    img.parentElement.querySelector(".note").hidden=!!safeUrl(u);
+    const img=$("#"+id),src=safeUrl(u);
+    img.hidden=!src;
+    if(src&&img.getAttribute("src")!==src)img.src=src;
   });
   const skeleton='<div class="sk"></div>'.repeat(3);
   $("#serviceGrid").innerHTML=S.loading?skeleton:(S.services.map(v=>`<article class="card">
@@ -828,6 +855,7 @@ async function seed(){
   if(!cur.doctorsSeeded)put("doctors",DEFAULT_DOCTORS);
   batch.set(ref,{...init,servicesSeeded:true,doctorsSeeded:true},{merge:true});
   await batch.commit();
+  await bump();
 }
 function watchAdmin(){
   const {db,fs}=F;
@@ -983,7 +1011,7 @@ async function busy(btn,job){
   try{await job()}catch(e){console.warn(e);toast(t(["badFile","needImg"].includes(e.message)?e.message:"failed"),"bad")}
   finally{btn.disabled=false;btn.classList.remove("loading")}
 }
-const saveSettings=data=>F.fs.setDoc(F.fs.doc(F.db,"settings","public"),data,{merge:true});
+const saveSettings=async data=>{await F.fs.setDoc(F.fs.doc(F.db,"settings","public"),data,{merge:true});await bump()};
 
 adminEl.addEventListener("click",e=>{
   const b=e.target.closest("[data-view],[data-a],[data-status]");if(!b||!F)return;
@@ -999,6 +1027,7 @@ adminEl.addEventListener("click",e=>{
   else if(a==="del"){if(confirm(t("sure")))busy(b,async()=>{
       const real=COLS[col]||col,x=(A[real]||[]).find(r=>r.id===id);
       await fs.deleteDoc(fs.doc(db,real,id));
+      if(real!=="messages")await bump();
       await Promise.all([x?.imagePath,x?.photoPath,x?.path,x?.beforePath].map(removeFile));toast(t("deleted"),"good")})}
   else if(a==="delCat"){if(confirm(t("sure")))busy(b,async()=>{const categories=S.settings.categories.filter(c=>c.id!==id);await saveSettings({categories});S.settings.categories=categories;renderAdmin()})}
 });
@@ -1031,7 +1060,7 @@ modal.addEventListener("submit",e=>{
       if(id)await fs.updateDoc(fs.doc(db,real,id),data);
       else await fs.addDoc(fs.collection(db,real),{...data,createdAt:fs.serverTimestamp()});
     }catch(err){await Promise.all(fresh.map(removeFile));throw err}
-    await Promise.all(stale.map(removeFile));modal.close();toast(t("saved"),"good");
+    await bump();await Promise.all(stale.map(removeFile));modal.close();toast(t("saved"),"good");
   });
 });
 
@@ -1042,12 +1071,13 @@ function route(){
   if(admin){renderAdmin();scrollTo(0,0)}
 }
 addEventListener("hashchange",()=>{const wasAway=$("#site").hidden;route();if(wasAway&&!$("#site").hidden)(document.getElementById(location.hash.slice(1))||document.body).scrollIntoView()});
-const hidePreloader=()=>$("#preloader").classList.add("done");
-applyLang();route();setTimeout(hidePreloader,350);
-const fallback=setTimeout(()=>{if(S.loading){S.loading=false;renderPublic()}},6000);
+applyLang();route();
+/* returning visitors see the saved copy at once; first visit waits briefly for real data */
+const fallback=setTimeout(()=>{if(S.loading){S.loading=false;renderPublic()}hidePreloader()},7000);
+await restoreCache();
 initFirebase()
   .then(()=>{watchPublic();watchAuth()})
-  .catch(e=>{console.warn("Firebase unavailable:",e);clearTimeout(fallback);S.loading=false;A.checking=false;renderPublic();if(!adminEl.hidden)renderAdmin()});
+  .catch(e=>{console.warn("Firebase unavailable:",e);clearTimeout(fallback);S.loading=false;A.checking=false;renderPublic();hidePreloader();if(!adminEl.hidden)renderAdmin()});
 </script>
 </body>
 </html>
