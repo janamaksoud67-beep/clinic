@@ -13,6 +13,8 @@
 <!-- After deployment add: <meta property="og:url" content="https://YOUR-SITE/"> and <meta property="og:image" content="https://YOUR-SITE/cover.jpg"> -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%231769AA' d='M7 2C4 2 2.500 4.500 3 8c.400 2.600 1.600 3.600 2 6.500.500 3.500 1 7.500 2.800 7.500 2.100 0 1.500-6 4.200-6s2.100 6 4.200 6c1.800 0 2.300-4 2.800-7.500.400-2.900 1.600-3.900 2-6.500.500-3.500-1-6-4-6-2 0-3 1-5 1S9 2 7 2z'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.15.0/firebase-app.js">
+<link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,300;6..72,400;6..72,500&family=Tajawal:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -533,6 +535,8 @@ kind:["Type","النوع"],single:["Clinic photo","صورة للعيادة"],pai
 consent:["The patient gave written consent to publish these photos.","أعطى المريض موافقة خطية على نشر هذه الصور."],
 revName:["Patient name (as they agreed to show it)","اسم المريض (كما وافق على إظهاره)"],revText:["Their words","نص رأيه"],approved:["Approved and visible","معتمد وظاهر"],real:["This is real feedback from a patient who agreed to publication.","هذا رأي حقيقي من مريض وافق على نشره."],
 needRules:["Publish the new Firestore rules so visitors can cache the site.","انشر قواعد Firestore الجديدة حتى يعمل حفظ الموقع على أجهزة الزوار."],
+vToday:["Visitors today","زوار اليوم"],vWeek:["Last 7 days","آخر 7 أيام"],vMonth:["Last 30 days","آخر 30 يوماً"],vTotal:["All visits","كل الزيارات"],visitors:["Visitors","الزوار"],
+vHint:["One visit per device per day. Staff devices are not counted.","زيارة واحدة لكل جهاز في اليوم. أجهزة الإدارة لا تُحتسب."],
 badFile:["Use a JPG, PNG or WebP image under 8 MB.","استخدم صورة JPG أو PNG أو WebP بحجم أقل من 8 ميغابايت."],needImg:["Add the required image.","أضف الصورة المطلوبة."],
 addrEn:["Address (English)","العنوان (إنجليزي)"],addrAr:["Address (Arabic)","العنوان (عربي)"],hrsEn:["Opening hours (English)","ساعات العمل (إنجليزي)"],hrsAr:["Opening hours (Arabic)","ساعات العمل (عربي)"],
 waNum:["WhatsApp number with country code","رقم واتساب مع رمز البلد"],igUrl:["Instagram URL","رابط إنستغرام"],mapsUrl:["Google Maps link","رابط خرائط غوغل"],mapQ:["Map pin: coordinates or full address","موقع الدبوس: إحداثيات أو عنوان كامل"],
@@ -588,12 +592,18 @@ const S={settings:{...DEFAULT_SETTINGS},services:DEFAULT_SERVICES,doctors:DEFAUL
 /* ---------- 5. Firebase (loaded dynamically so the site still shows if the CDN fails) ---------- */
 let F=null; // {db, auth, storage, fs, au, st}
 async function initFirebase(){
-  const [app,fs,au,st]=await Promise.all(["app","firestore","auth","storage"].map(m=>import(`${SDK}firebase-${m}.js`)));
+  const [app,fs]=await Promise.all(["app","firestore"].map(m=>import(`${SDK}firebase-${m}.js`)));
   const a=app.initializeApp(firebaseConfig);
   if(APPCHECK_SITE_KEY){const c=await import(SDK+"firebase-app-check.js");c.initializeAppCheck(a,{provider:new c.ReCaptchaV3Provider(APPCHECK_SITE_KEY),isTokenAutoRefreshEnabled:true})}
-  F={db:fs.getFirestore(a),auth:au.getAuth(a),storage:st.getStorage(a),fs,au,st};
+  F={app:a,db:fs.getFirestore(a),fs};
   import(SDK+"firebase-analytics.js").then(async an=>{if(await an.isSupported())an.getAnalytics(a)}).catch(()=>{});
 }
+/* Auth and Storage are only downloaded for the admin */
+let adminSdk;
+const loadAdmin=()=>adminSdk??=Promise.all(["auth","storage"].map(m=>import(`${SDK}firebase-${m}.js`)))
+  .then(([au,st])=>{Object.assign(F,{au,st,auth:au.getAuth(F.app),storage:st.getStorage(F.app)});watchAuth()})
+  .catch(e=>{adminSdk=undefined;console.warn(e);toast(t("loadErr"),"bad")});
+const needsAdmin=()=>location.hash==="#admin"||store.get("staff");
 const rows=snap=>snap.docs.map(d=>({...d.data(),id:d.id}));
 /* Device cache (IndexedDB: localStorage is too small for photos) */
 const idb=(mode,run)=>new Promise((ok,no)=>{
@@ -636,6 +646,15 @@ function watchPublic(){
   fs.onSnapshot(fs.doc(db,"meta","version"),
     s=>refresh(s.exists()?s.data().v:null),
     e=>{console.warn("meta/version:",e.code||e);refresh(null)});
+}
+/* Visitor counter: once per device per day; devices used for admin are skipped */
+async function countVisit(){
+  const day=today();
+  if(location.hash==="#admin"||store.get("staff")||store.get("visit")===day)return;
+  const {db,fs}=F,batch=fs.writeBatch(db);
+  for(const id of [day,"total"])batch.set(fs.doc(db,"visits",id),{n:fs.increment(1)},{merge:true});
+  store.set("visit",day); // set first so a fast reload does not count twice
+  await batch.commit().catch(e=>{store.set("visit","");console.warn("visit:",e.code||e)});
 }
 /* Admin changes bump the version so every visitor refreshes once */
 const bump=()=>F.fs.setDoc(F.fs.doc(F.db,"meta","version"),{v:Date.now()}).catch(e=>{console.warn(e);toast(t("needRules"),"bad")});
@@ -826,7 +845,7 @@ $$("main section[id]").forEach(s=>spy.observe(s));
 /* ---------- 9. Admin dashboard ----------
    The UI is only convenience: every read and write below is authorised by
    Firestore / Storage rules that require an admins/{uid} document. */
-const A={user:null,view:"over",appts:[],messages:[],services:[],doctors:[],gallery:[],testimonials:[],filters:{q:"",date:"",service:"",status:""},unsubs:[],checking:true};
+const A={user:null,view:"over",appts:[],messages:[],services:[],doctors:[],gallery:[],testimonials:[],visits:[],filters:{q:"",date:"",service:"",status:""},unsubs:[],checking:true};
 const adminEl=$("#admin");
 const COLS={services:"services",doctors:"doctors",gallery:"gallery",reviews:"testimonials"};
 const NAV=[["over","aOver","chip"],["appts","aAppts","clock"],["services","aServices","tooth"],["doctors","aDoctors","team"],["gallery","aGallery","sparkle"],["reviews","aReviews","heart"],["messages","aMsgs","mail"],["settings","aSettings","menu"]];
@@ -839,7 +858,7 @@ function watchAuth(){
       try{
         const ok=(await fs.getDoc(fs.doc(db,"admins",user.uid))).exists();
         if(!ok)throw new Error("denied");
-        A.user=user;await seed();watchAdmin();
+        A.user=user;store.set("staff","1");await seed();watchAdmin();
       }catch(e){console.warn(e);toast(t("aDenied"),"bad");await au.signOut(auth)}
     }else{A.appts=[];A.messages=[];if(modal.open)modal.close()}
     A.checking=false;if(!adminEl.hidden)renderAdmin();
@@ -867,6 +886,7 @@ function watchAdmin(){
   listen(fs.collection(db,"doctors"),"doctors",byOrder);
   listen(fs.collection(db,"gallery"),"gallery");
   listen(fs.collection(db,"testimonials"),"testimonials");
+  listen(fs.collection(db,"visits"),"visits");
 }
 /* Live updates only redraw the content area, so typing in filters is not interrupted */
 function refreshAdmin(key){
@@ -879,7 +899,7 @@ function renderAdmin(){
     adminEl.innerHTML=`<div class="login"><form class="panel" id="loginForm" novalidate><span data-logo>${logoHtml()}</span><h1>${t("aLogin")}</h1>
       <div class="field"><label for="l-email">${t("fEmail")}</label><input id="l-email" name="email" type="email" autocomplete="username" dir="ltr" required></div>
       <div class="field"><label for="l-pass">${t("aPass")}</label><input id="l-pass" name="password" type="password" autocomplete="current-password" dir="ltr" required></div>
-      <button class="btn" type="submit" ${!F||A.checking?"disabled":""}>${t("aSign")}</button>
+      <button class="btn" type="submit" ${!F?.auth||A.checking?"disabled":""}>${t("aSign")}</button>
       <button type="button" class="link" data-a="reset">${t("aForgot")}</button>
       <div class="actions"><a class="link" href="#home">${t("aBack")}</a><button type="button" class="lang" data-lang-toggle>${lang==="en"?"عربي":"EN"}</button></div></form></div>`;
     return;
@@ -908,9 +928,25 @@ const itemRow=(col,x,img,title,sub,state="")=>`<div class="row">${safeUrl(img)?`
   <div class="btns">${col==="gallery"?"":`<button class="btn ghost sm" data-a="edit" data-col="${col}" data-id="${esc(x.id)}">${t("edit")}</button>`}<button class="btn danger sm" data-a="del" data-col="${col}" data-id="${esc(x.id)}">${t("del")}</button></div></div>`;
 const addBtn=col=>`<p style="margin-bottom:14px"><button class="btn" data-a="edit" data-col="${col}">${t("add")}</button></p>`;
 const vis=on=>`<span class="badge ${on?"on":"off"}">${on?"●":"○"}</span>`;
+/* Sum of the last N days (today included) */
+function visitsIn(days){
+  const d=new Date(today()+"T00:00:00Z");d.setUTCDate(d.getUTCDate()-(days-1));
+  const from=d.toISOString().slice(0,10);
+  return A.visits.filter(x=>x.id!=="total"&&x.id>=from&&x.id<=today()).reduce((s,x)=>s+(x.n||0),0);
+}
+/* One row per day, newest first, last 14 days */
+function dailyVisits(){
+  const d=new Date(today()+"T00:00:00Z");
+  return `<div class="rows" style="margin-bottom:24px">${Array.from({length:14},()=>{
+    const id=d.toISOString().slice(0,10);d.setUTCDate(d.getUTCDate()-1);
+    return `<div class="row"><div class="grow" dir="ltr">${id}</div><b>${A.visits.find(x=>x.id===id)?.n||0}</b></div>`}).join("")}</div>`;
+}
+const statCards=list=>`<div class="stats">${list.map(([v,k])=>`<div class="stat"><b>${v}</b>${t(k)}</div>`).join("")}</div>`;
+const visitorStats=()=>`<h3 style="margin-bottom:6px">${t("visitors")}</h3><p style="color:var(--muted);margin-bottom:14px">${t("vHint")}</p>`+
+  statCards([[visitsIn(1),"vToday"],[visitsIn(7),"vWeek"],[visitsIn(30),"vMonth"],[A.visits.find(x=>x.id==="total")?.n||0,"vTotal"]])+dailyVisits();
 const VIEWS={
   over(){const n=s=>A.appts.filter(a=>a.status===s).length;
-    return `<div class="stats">${[[A.appts.length,"sTotal"],[n("Pending"),"Pending"],[n("Confirmed"),"Confirmed"],[n("Completed"),"Completed"],[A.services.length,"sServices"]].map(([v,k])=>`<div class="stat"><b>${v}</b>${t(k)}</div>`).join("")}</div><h3 style="margin-bottom:14px">${t("recent")}</h3><div class="rows">${apptRows(A.appts.slice(0,6))}</div>`},
+    return visitorStats()+`<div class="stats">${[[A.appts.length,"sTotal"],[n("Pending"),"Pending"],[n("Confirmed"),"Confirmed"],[n("Completed"),"Completed"],[A.services.length,"sServices"]].map(([v,k])=>`<div class="stat"><b>${v}</b>${t(k)}</div>`).join("")}</div><h3 style="margin-bottom:14px">${t("recent")}</h3><div class="rows">${apptRows(A.appts.slice(0,6))}</div>`},
   appts(){const f=A.filters,opt=(v,l,sel)=>`<option value="${esc(v)}" ${v===sel?"selected":""}>${esc(l)}</option>`;
     const names=[...new Set([...A.services.map(s=>s.title_en),...A.appts.map(a=>a.service)])];
     return `<div class="tools"><div class="field"><input data-f="q" placeholder="${t("search")}" aria-label="${t("search")}" value="${esc(f.q)}"></div>
@@ -1068,15 +1104,16 @@ modal.addEventListener("submit",e=>{
 function route(){
   const h=location.hash,admin=h==="#admin",lost=h.startsWith("#/");
   $("#site").hidden=admin||lost;adminEl.hidden=!admin;$("#notFound").hidden=!lost;
-  if(admin){renderAdmin();scrollTo(0,0)}
+  if(admin){renderAdmin();scrollTo(0,0);if(F)loadAdmin()}
 }
 addEventListener("hashchange",()=>{const wasAway=$("#site").hidden;route();if(wasAway&&!$("#site").hidden)(document.getElementById(location.hash.slice(1))||document.body).scrollIntoView()});
 applyLang();route();
+if(location.hash!=="#admin")hidePreloader(); // show the page at once; lists fill in when data arrives
 /* returning visitors see the saved copy at once; first visit waits briefly for real data */
 const fallback=setTimeout(()=>{if(S.loading){S.loading=false;renderPublic()}hidePreloader()},7000);
 await restoreCache();
 initFirebase()
-  .then(()=>{watchPublic();watchAuth()})
+  .then(()=>{watchPublic();countVisit();if(needsAdmin())loadAdmin()})
   .catch(e=>{console.warn("Firebase unavailable:",e);clearTimeout(fallback);S.loading=false;A.checking=false;renderPublic();hidePreloader();if(!adminEl.hidden)renderAdmin()});
 </script>
 </body>
